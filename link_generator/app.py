@@ -3,12 +3,17 @@ from flask import Flask, request, render_template
 import pandas as pd
 import os
 import re
+import csv
 from datetime import datetime
 from urllib.parse import (
     quote_plus, urlsplit, urlunsplit, parse_qsl, urlencode
 )
 
 app = Flask(__name__)
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
 GOOGLE_SHEET_CSV = (
     "https://docs.google.com/spreadsheets/d/"
@@ -31,7 +36,6 @@ CREATIVE_SIZES = [
     "800x800"
 ]
 
-# Required tracking parameters
 TRACKING_MACROS = {
     "clickid": "{clickid}",
     "gaid": "{gaid}",
@@ -50,16 +54,13 @@ LINK_TYPES = [
     "Onelink vta"
 ]
 
-
-# --------------------------------------------------
-# CREATE STATISTICS FILE
-# --------------------------------------------------
-
-if not os.path.exists(STATS_FILE):
-    with open(STATS_FILE, "w", encoding="utf-8") as f:
-        f.write(
-            "date,campaign,link_type,pid_count,links_generated\n"
-        )
+STATS_COLUMNS = [
+    "date",
+    "campaign",
+    "link_type",
+    "pid_count",
+    "links_generated"
+]
 
 
 # --------------------------------------------------
@@ -68,69 +69,156 @@ if not os.path.exists(STATS_FILE):
 
 def load_data():
 
-    df = pd.read_csv(GOOGLE_SHEET_CSV)
+    try:
 
-    df.columns = df.columns.str.strip()
-
-    df = df.apply(
-        lambda col: col.map(
-            lambda value: (
-                value.strip().replace("\u00A0", " ")
-                if isinstance(value, str)
-                else value
-            )
+        df = pd.read_csv(
+            GOOGLE_SHEET_CSV,
+            dtype=str,
+            keep_default_na=False,
+            na_filter=False,
+            encoding="utf-8-sig"
         )
-    )
 
-    df.fillna("", inplace=True)
+        # Clean column names
+        df.columns = [
+            str(col).replace("\ufeff", "").strip()
+            for col in df.columns
+        ]
 
-    return df
+        # Clean all cell values safely
+        for col in df.columns:
+
+            df[col] = (
+                df[col]
+                .astype(str)
+                .str.replace("\u00a0", " ", regex=False)
+                .str.strip()
+            )
+
+        # Remove completely empty rows
+        df = df[
+            df.apply(
+                lambda row: any(
+                    str(value).strip() != ""
+                    for value in row
+                ),
+                axis=1
+            )
+        ].reset_index(drop=True)
+
+        # Check required columns
+        required_columns = ["Campaign", "os"]
+
+        missing_columns = [
+            col for col in required_columns
+            if col not in df.columns
+        ]
+
+        if missing_columns:
+
+            raise ValueError(
+                "Missing Google Sheet columns: "
+                + ", ".join(missing_columns)
+                + ". Please check your sheet headers."
+            )
+
+        print("Google Sheet loaded successfully.")
+        print("Columns:", df.columns.tolist())
+        print("Total rows:", len(df))
+
+        return df
+
+    except Exception as e:
+
+        print("GOOGLE SHEET LOADING ERROR:", str(e))
+        raise
 
 
 # --------------------------------------------------
 # TRACK LINK STATISTICS
 # --------------------------------------------------
 
-def log_link_stats(campaign, link_type, pid_count, links_generated):
+def log_link_stats(
+    campaign,
+    link_type,
+    pid_count,
+    links_generated
+):
 
     date_str = datetime.now().strftime("%Y-%m-%d")
 
+    rows = []
+
+    # Read existing statistics safely
     if os.path.exists(STATS_FILE):
-        stats_df = pd.read_csv(STATS_FILE)
-    else:
-        stats_df = pd.DataFrame(columns=[
-            "date",
-            "campaign",
-            "link_type",
-            "pid_count",
-            "links_generated"
-        ])
 
-    mask = (
-        (stats_df["date"] == date_str) &
-        (stats_df["campaign"] == campaign) &
-        (stats_df["link_type"] == link_type) &
-        (stats_df["pid_count"] == pid_count)
-    )
+        try:
 
-    if mask.any():
+            with open(
+                STATS_FILE,
+                "r",
+                newline="",
+                encoding="utf-8"
+            ) as f:
 
-        stats_df.loc[mask, "links_generated"] += links_generated
+                reader = csv.DictReader(f)
 
-    else:
+                rows = list(reader)
 
-        stats_df = pd.concat([
-            stats_df,
-            pd.DataFrame([{
-                "date": date_str,
-                "campaign": campaign,
-                "link_type": link_type,
-                "pid_count": pid_count,
-                "links_generated": links_generated
-            }])
-        ], ignore_index=True)
+        except (csv.Error, OSError):
 
-    stats_df.to_csv(STATS_FILE, index=False)
+            rows = []
+
+    # Find matching record
+    found = False
+
+    for row in rows:
+
+        if (
+            row.get("date") == date_str
+            and row.get("campaign") == campaign
+            and row.get("link_type") == link_type
+            and str(row.get("pid_count", "")) == str(pid_count)
+        ):
+
+            current_count = int(
+                row.get("links_generated") or 0
+            )
+
+            row["links_generated"] = str(
+                current_count + int(links_generated)
+            )
+
+            found = True
+            break
+
+    # Create new record
+    if not found:
+
+        rows.append({
+            "date": date_str,
+            "campaign": campaign,
+            "link_type": link_type,
+            "pid_count": str(pid_count),
+            "links_generated": str(links_generated)
+        })
+
+    # Save statistics
+    with open(
+        STATS_FILE,
+        "w",
+        newline="",
+        encoding="utf-8"
+    ) as f:
+
+        writer = csv.DictWriter(
+            f,
+            fieldnames=STATS_COLUMNS
+        )
+
+        writer.writeheader()
+
+        writer.writerows(rows)
 
 
 # --------------------------------------------------
@@ -155,7 +243,6 @@ def update_url_parameters(link, parameters):
         "af_adset"
     }
 
-    # All parameter names supplied by this function
     required_names = {
         key.lower() for key in parameters
     }
@@ -163,13 +250,12 @@ def update_url_parameters(link, parameters):
     seen_names = set()
     updated_params = []
 
-    # Process existing URL parameters
+    # Process existing parameters
     for key, value in query_params:
 
         key_lower = key.lower()
 
-        # Remove existing af_ad and af_adset.
-        # The selected values will be added below.
+        # Remove old af_ad and af_adset
         if key_lower in override_names:
             continue
 
@@ -183,7 +269,7 @@ def update_url_parameters(link, parameters):
 
         updated_params.append((key, value))
 
-    # Add selected values and missing tracking macros
+    # Add selected values and missing macros
     for key, value in parameters.items():
 
         key_lower = key.lower()
@@ -225,29 +311,38 @@ def apply_tracking_macros(
 
     parameters = {}
 
-    # Standard attribution macros
     parameters.update(TRACKING_MACROS)
 
-    # Selected creative size -> af_ad
+    # Creative Size -> af_ad
     if creative_size:
+
         parameters["af_ad"] = creative_size
 
-    # Selected Delivery POC -> af_adset
+    # Delivery POC -> af_adset
     if delivery_poc:
+
         parameters["af_adset"] = delivery_poc
 
     # Campaign -> c
     if campaign:
+
         parameters["c"] = campaign
 
-    return update_url_parameters(link, parameters)
+    return update_url_parameters(
+        link,
+        parameters
+    )
 
 
 # --------------------------------------------------
 # PUBLISHER MACROS
 # --------------------------------------------------
 
-def apply_publisher_macros(link, publisher, publisher_macros):
+def apply_publisher_macros(
+    link,
+    publisher,
+    publisher_macros
+):
 
     if not link or not publisher or not publisher_macros:
         return link
@@ -269,9 +364,10 @@ def apply_publisher_macros(link, publisher, publisher_macros):
             link = re.sub(
                 rf'([?&]){re.escape(macro)}=[^&#]*',
                 lambda m: (
-                    m.group(1) +
-                    macro + "=" +
-                    quote_plus(publisher)
+                    m.group(1)
+                    + macro
+                    + "="
+                    + quote_plus(publisher)
                 ),
                 link,
                 flags=re.IGNORECASE
@@ -293,7 +389,11 @@ def apply_publisher_macros(link, publisher, publisher_macros):
 # ANGEL ONE LOGIC
 # --------------------------------------------------
 
-def apply_angel_one_logic(link, campaign, pid):
+def apply_angel_one_logic(
+    link,
+    campaign,
+    pid
+):
 
     campaign_name = (
         campaign.lower()
@@ -328,7 +428,7 @@ def generate_final_link(
 
     link = base_link.strip()
 
-    # Replace PID if it already exists
+    # Replace existing PID
     link = re.sub(
         r'([?&])pid=[^&#]*',
         lambda m: m.group(1) + "pid=" + pid,
@@ -343,14 +443,14 @@ def generate_final_link(
         publisher_macros
     )
 
-    # Angel One campaign logic
+    # Angel One logic
     link = apply_angel_one_logic(
         link,
         campaign,
         pid
     )
 
-    # Add or update all tracking parameters
+    # Tracking parameters
     link = apply_tracking_macros(
         link,
         campaign,
@@ -362,6 +462,19 @@ def generate_final_link(
 
 
 # --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
+@app.route("/health")
+def health():
+
+    return {
+        "status": "ok",
+        "message": "Link Generator is running"
+    }
+
+
+# --------------------------------------------------
 # MAIN ROUTE
 # --------------------------------------------------
 
@@ -369,6 +482,7 @@ def generate_final_link(
 def index():
 
     try:
+
         df = load_data()
 
     except Exception as error:
@@ -378,13 +492,16 @@ def index():
             500
         )
 
-    campaigns = sorted(
-        df["Campaign"].dropna().astype(str).unique()
-    )
+    # Remove blank campaign and OS values
+    campaigns = sorted([
+        value for value in df["Campaign"].unique()
+        if value.strip()
+    ])
 
-    oses = sorted(
-        df["os"].dropna().astype(str).unique()
-    )
+    oses = sorted([
+        value for value in df["os"].unique()
+        if value.strip()
+    ])
 
     final_links = []
 
@@ -394,7 +511,11 @@ def index():
             "campaign", ""
         ).strip()
 
-        os_vals = request.form.getlist("os")
+        os_vals = [
+            value.strip()
+            for value in request.form.getlist("os")
+            if value.strip()
+        ]
 
         pid_inputs = [
             p.strip()
@@ -406,12 +527,10 @@ def index():
             "publisher", ""
         ).strip()
 
-        # Read selected Delivery POC
         delivery_poc = request.form.get(
             "delivery_poc", ""
         ).strip()
 
-        # Read selected Creative Size
         creative_size = request.form.get(
             "creative_size", ""
         ).strip()
@@ -463,8 +582,8 @@ def index():
         else:
 
             row_matches = df[
-                (df["Campaign"].astype(str) == campaign) &
-                (df["os"].astype(str).isin(os_vals))
+                (df["Campaign"] == campaign)
+                & (df["os"].isin(os_vals))
             ]
 
             if row_matches.empty:
@@ -477,11 +596,15 @@ def index():
 
                 generated_set = set()
 
-                # ------------------------------------------
+                # ----------------------------------
                 # SPECIAL LINKS
-                # ------------------------------------------
+                # ----------------------------------
 
-                for lt in ["Onelink CTA", "Onelink vta", "CTV"]:
+                for lt in [
+                    "Onelink CTA",
+                    "Onelink vta",
+                    "CTV"
+                ]:
 
                     if lt not in selected_link_types:
                         continue
@@ -491,10 +614,13 @@ def index():
 
                     for _, row in row_matches.iterrows():
 
-                        value = row.get(lt, "")
+                        value = str(
+                            row.get(lt, "")
+                        ).strip()
 
                         if value:
-                            base_link = str(value).strip()
+
+                            base_link = value
                             row_ref = row
                             break
 
@@ -502,7 +628,9 @@ def index():
                         continue
 
                     publisher_macros = str(
-                        row_ref.get("Publisher name", "")
+                        row_ref.get(
+                            "Publisher name", ""
+                        )
                     ).strip()
 
                     for pid in pid_inputs:
@@ -535,13 +663,15 @@ def index():
                         len(pid_inputs)
                     )
 
-                # ------------------------------------------
+                # ----------------------------------
                 # NORMAL LINKS
-                # ------------------------------------------
+                # ----------------------------------
 
                 for _, row in row_matches.iterrows():
 
-                    os_val = str(row.get("os", "")).strip()
+                    os_val = str(
+                        row.get("os", "")
+                    ).strip()
 
                     publisher_macros = str(
                         row.get("Publisher name", "")
@@ -567,7 +697,11 @@ def index():
 
                         for pid in pid_inputs:
 
-                            key = (lt, os_val, pid)
+                            key = (
+                                lt,
+                                os_val,
+                                pid
+                            )
 
                             if key in generated_set:
                                 continue
@@ -583,10 +717,12 @@ def index():
                             )
 
                             final_links.append(
-                                f"{lt} (OS: {os_val}, PID: {pid}): {link}"
+                                f"{lt} (OS: {os_val}, "
+                                f"PID: {pid}): {link}"
                             )
 
                             generated_set.add(key)
+
                             generated_count += 1
 
                         if generated_count:
@@ -614,6 +750,7 @@ def index():
 # --------------------------------------------------
 
 if __name__ == "__main__":
+
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 5000)),
